@@ -52,6 +52,8 @@ The code is organized around the three stages of the paper:
 We recommend a recent NVIDIA GPU with CUDA support. The environment was developed with PyTorch 1.12 and CUDA 11.6. Compiling the CUDA extensions in `submodules/` requires a CUDA toolkit (`nvcc`) compatible with your GPU.
 
 ```bash
+# Ubuntu / Debian: GLM headers are required by the CUDA rasterizer
+sudo apt-get install libglm-dev
 conda env create -f environment.yml
 conda activate infolod
 ```
@@ -79,7 +81,7 @@ output/<scene>/
 └── point_cloud_collision_mesh.obj    # Generated in Step 1
 ```
 
-The pre-trained 3DGS model can be produced by any standard 3DGS training pipeline. `config.yaml` describes the scene (paths, background, image scale, etc.) and is read by `scripts/build_lod.py` and `scripts/render_lod.py`.
+Use a standard degree-3 3DGS teacher PLY with XYZ, opacity, scale, rotation, three `f_dc_*` and 45 `f_rest_*` fields. The teacher loader requires these fields even when rendering at a lower SH degree. `config.yaml` describes the scene (paths, background, image scale, etc.) and is read by `scripts/build_lod.py` and `scripts/render_lod.py`.
 
 Example setup for Rubble:
 
@@ -89,6 +91,11 @@ cp configs/rubble.yaml output/rubble/config.yaml
 # Copy your pre-trained point_cloud.ply to output/rubble/point_cloud.ply
 # Put the COLMAP scene at the path specified by scene_dirpath in config.yaml
 ```
+
+Steps 1–3 do not need the original training images. Step 4 uses the COLMAP camera records and reads the matching images from disk. For the Rubble config, provide the following under `data/rubble/train/`:
+
+- `sparse/0/cameras.bin` and `sparse/0/images.bin` with undistorted PINHOLE or SIMPLE_PINHOLE cameras, or the PINHOLE text equivalents.
+- `images/` with paths matching the COLMAP image names.
 
 ## Usage
 
@@ -112,7 +119,7 @@ python scripts/generate_views.py \
   --low_h -1.5 --high_h -3.0 \
   --low_iter 400 --high_iter 200 \
   --increase_radius 15 \
-  --up_axis -z
+  --up_axis=-z
 ```
 
 The resulting poses are saved to `output/rubble/camera_poses_bfs.txt`.
@@ -121,7 +128,7 @@ The resulting poses are saved to `output/rubble/camera_poses_bfs.txt`.
 
 `scripts/generate_views.py` fits the main ground plane of the collision mesh with RANSAC and uses its normal as the vertical axis (`up_vec`), so camera height and viewing direction are perpendicular to the scene ground plane rather than assuming the ground is exactly parallel to the world XY plane. The fitted normal is then oriented by `--up_axis`:
 
-- `--up_axis -z`: choose the normal pointing toward -Z (Z-down; camera sits on the -Z side and looks toward +Z). Used by Rubble, Building and NWPU.
+- `--up_axis=-z`: choose the normal pointing toward -Z (Z-down; camera sits on the -Z side and looks toward +Z). Used by Rubble, Building and NWPU.
 - `--up_axis +z`: choose the normal pointing toward +Z (Z-up; camera sits on the +Z side and looks toward -Z). Used by MatrixCity.
 
 These are the conventions of the scenes used in the paper, but a COLMAP-derived scene may have a different Z direction depending on how it was aligned. Always check the actual scene coordinates; do **not** infer the up direction from the average face-normal sign of the collision mesh (mesh normals depend on reconstruction/triangulation and are unrelated to the world axis convention). The default is `-z`; pass `+z` for Z-up scenes such as MatrixCity. If you prefer using the raw coordinate axis without plane fitting, pass `--no_ground_plane_fit`.
@@ -135,7 +142,9 @@ python scripts/build_lod.py -o output/rubble/ \
   --camera_poses_type bfs
 ```
 
-LoD assets and intermediate results are written to `output/rubble/lod_data/`.
+The builder writes optimized PLYs and build metadata under `output/rubble/lod_data/`. It creates LOD1 and, for larger scenes, LOD2. The default is 5,000 distillation iterations per level. Set `lod_iterations` in the scene config for short test runs.
+
+The builder checks input file sizes and modification times, camera type, grid dimensions and SH degree before reusing optimized PLYs. If inputs change or metadata is missing, use a new scene directory or pass `--rebuild` to **replace the generated LoD PLYs**. Keep the teacher and camera poses in the scene directory.
 
 ### Step 4 — Stage 3: budget-aware streaming rendering
 
@@ -147,6 +156,10 @@ python scripts/render_lod.py -o output/rubble/ \
 ```
 
 Rendered images are written under `output/rubble/render/`. Remove `--use_adaptive` to render with the single-LoD path, or use `--use_multilod` for dual-LoD rendering.
+
+Both commands use `output/rubble/cache/` by default. Use `--cache_dir PATH` to select another directory. The renderer rebuilds missing partitions from the PLYs and reports which levels it loaded. Use only trusted local cache files because they are serialized with Python pickle. Keep cell sizes consistent across construction and rendering.
+
+Adaptive rendering saves images by default. Disk writes can affect throughput measurements.
 
 The streaming VRAM budget is configured in `infolod/config.py` (`VRAM_BUDGET_MB`).
 
@@ -174,6 +187,10 @@ python scripts/visualize_cameras.py \
   --poses_file output/rubble/camera_poses_bfs.txt \
   --mesh_file output/rubble/point_cloud_collision_mesh.obj
 ```
+
+## GPU smoke test
+
+Run `python tests/smoke_gpu.py` in the installed environment from the repository root. It creates a temporary synthetic scene, extracts a collision mesh, generates views, distills two LoD levels for two iterations each, checks reuse, and exercises adaptive, dual and single rendering. The test checks pipeline operation and image output. It does not measure paper quality or performance.
 
 ## Scene parameters
 

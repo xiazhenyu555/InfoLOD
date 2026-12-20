@@ -7,7 +7,6 @@ InfoLoD render_views 集成模块
 import os
 import sys
 import torch
-import pickle
 import heapq
 import time
 import numpy as np
@@ -17,6 +16,9 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from pathlib import Path
+from infolod.partition_cache import partition, match_chunk, file_stamp
+import json
 from infolod import InfoLoDSystem
 from gaussian_renderer import render
 from scene.cameras import get_render_camera
@@ -41,11 +43,7 @@ from numba import njit, prange
 from infolod.utils import (
     clear_cuda_cache_aggressively, 
     monitor_gpu_memory,
-    generate_cache_key,
-    get_cache_filepath,
-    load_partition_cache,
     color_correct,
-    load_lod1_cache
 )
 
 from infolod.render_utils import (
@@ -783,14 +781,6 @@ class LODSelector:
             visible_chunks_meta, camera_position
         )
         print(f"time Phase A: {time.time() - phase_a_time:.6f} seconds")
-        # Phase B: Progressive refinement
-        # chunk_lod_assignments is dict {chunk_id: lod_level}
-        phase_b_time = time.time()
-        # chunk_lod_assignments = self.phase_b_refinement( #FIXME 是否可以取消
-        #     chunk_lod_assignments, visible_chunks_meta, camera_position,
-        #     total_points, total_vram_mb
-        # )
-        print(f"time Phase B: {time.time() - phase_b_time:.6f} seconds")
         print(f"time Total LOD Selection: {time.time() - phase_a_time:.6f} seconds")
         # Remove LRU update call
         # self.update_lru_cache(chunk_lod_assignments.keys())
@@ -800,11 +790,11 @@ class LODSelector:
         for lod_level in range(self.num_lods):
             chunk_lod_map[f'lod{lod_level}'] = []
         
-        for chunk_id, lod_level in chunk_lod_assignments.items():
-            lod_key = f'lod{lod_level}'
-            if lod_key in chunk_lod_map:
-                chunk_lod_map[lod_key].append(chunk_id)
-        
+        for chunk_id, requested in chunk_lod_assignments.items():
+            level, local_id = match_chunk(self.lod_systems, chunk_id, requested)
+            chunk_lod_assignments[chunk_id] = level
+            chunk_lod_map[f'lod{level}'].append(local_id)
+
         # Update previous frame state
         self.prev_chunk_lods = chunk_lod_assignments
         
@@ -816,253 +806,55 @@ class LODSelector:
         return chunk_lod_map, chunk_lod_assignments
 
 
-def create_lod_system(cell_size, bucket_stride, render_sh_degree):
-    """
-    创建多级LOD系统
-    
-    Args:
-        ply_path: PLY文件路径
-        cell_size: 基础cell尺寸
-        bucket_stride: 桶步长
-        render_sh_degree: 渲染球谐阶数
-        use_cache: 是否使用缓存
-        output_dir: 输出目录（用于保存LOD1 PLY文件）
-    
-    Returns:
-        lod_systems: 包含不同LOD级别的系统字典
-    """
-    lod_systems = {}
-    
-    # LOD 0: 原始分辨率 (0.5, 0.5, 4)
-    print("=== Creating LOD 0 (Original Resolution) ===")
-    lod0_system = InfoLoDSystem(
-        cell_size=cell_size,
-        bucket_stride=bucket_stride,
-        render_sh_degree=render_sh_degree
-    )
-    
-    # # 确保总是加载原始PLY数据（用于创建LOD1）
-    
-    ply_path = os.path.join(cfg.output_dirpath, "point_cloud.ply")
-    # # 设置LOD 0的空间分区
-    # 尝试使用缓存进行空间分区
-    used_cache = setup_spatial_partition_with_cache(
-        lod0_system, ply_path, cell_size, bucket_stride, True, True
-    )
-    
-    if not used_cache:
-        print("Cache failed,please run scripts/build_lod.py to generate the LOD cache...")
-        return None
-
-    lod0_system.setup_render_manager()
-    lod_systems['lod0'] = lod0_system
-    
-    if True:
-        
-        lod_level = 1
-        
-        while True:
-            # 计算当前LOD的cell size
-            new_cell_size = ( # 其实用处不大只用来判断是否覆盖整个场景了
-                lod0_system.cell_size[0] * (2 ** lod_level),
-                lod0_system.cell_size[1] * (2 ** lod_level),
-                lod0_system.cell_size[2]  # Z方向保持不变
-            )
-            print(f"\n=== Load LOD {lod_level} (Downsampled Resolution) ===")
-            print(f"Cell size: ({new_cell_size[0]:.2f}, {new_cell_size[1]:.2f}, {new_cell_size[2]:.2f})")  
-            
-            lod_system = load_lod_cache(
-                new_cell_size, bucket_stride,
-                render_sh_degree, ply_path=ply_path, lod_level=lod_level
-            )
-            if lod_system is None or lod_level >= 4:
+def create_lod_system(cfg, cell_size, bucket_stride, render_sh_degree, max_level=2):
+    root = Path(cfg.output_dirpath)
+    teacher = root / "point_cloud.ply"
+    if not teacher.is_file():
+        teacher = root / "point_cloud_merged.ply"
+    manifest = root / "lod_data" / "levels.json"
+    if max_level and manifest.exists():
+        max_level = min(max_level, json.loads(manifest.read_text())["max_level"])
+    systems = {}
+    origin = None
+    for level in range(max_level + 1):
+        source = teacher if level == 0 else root / "lod_data" / f"optimized_lod{level}.ply"
+        if not source.is_file():
+            if level == 2 and not manifest.exists():
                 break
-            
-            lod_systems[f'lod{lod_level}'] = lod_system
-            lod_level += 1
-    else:
-        # LOD 1: 更大的cell和降采样 (1.0, 1.0, 4)
-        print("=== Load LOD 1 (Downsampled Resolution) ===")
-        lod1_cell_size = (cell_size[0] * 2, cell_size[1] * 2, cell_size[2])
-        lod1_system = load_lod_cache(
-            lod1_cell_size, bucket_stride, 
-            render_sh_degree, ply_path=ply_path
-        )
-        lod_systems['lod1'] = lod1_system
-    
-    return lod_systems
+            raise FileNotFoundError(f"Missing {source}. Run scripts/build_lod.py first.")
+        if level:
+            metadata = source.with_suffix(".json")
+            if metadata.exists():
+                inputs = json.loads(metadata.read_text())
+                if inputs["teacher"] != file_stamp(teacher) or inputs["cells"] != list(cell_size):
+                    raise ValueError(f"Teacher or grid differs from {metadata}. Check --cell_size_* or rebuild.")
+            else:
+                print(f"Warning: legacy {source} has no build metadata")
+        system = InfoLoDSystem(cell_size=cell_size, bucket_stride=bucket_stride,
+                               render_sh_degree=render_sh_degree)
+        partition(system, source, cfg.cache_dir, render_sh_degree, origin)
+        system.point_data = None
+        system.setup_render_manager()
+        systems[f"lod{level}"] = system
+        if level == 0:
+            origin = next(iter(system.chunks_meta.values()))["world_origin"]
+    print("Loaded levels:", ", ".join(systems))
+    return systems
 
-
-def load_lod_cache(new_cell_size, bucket_stride, render_sh_degree, ply_path=None,lod_level=1):
-    """
-    创建降采样的LOD级别，支持缓存加载和保存
-    
-    Args:
-        base_system: 基础LOD系统
-        new_cell_size: 新的cell尺寸
-        bucket_stride: 桶步长
-        render_sh_degree: 渲染球谐阶数
-        ply_path: 原始PLY文件路径（用于缓存）
-        use_cache: 是否使用缓存
-        output_dir: 输出目录（用于保存LOD1 PLY文件）
-    
-    Returns:
-        新的LOD系统
-    """
-    # 尝试加载LOD1缓存
-    cache_data = None
-
-    cache_data = load_lod1_cache(ply_path, new_cell_size, bucket_stride, lod_level=lod_level)
-    
-    if cache_data is not None:
-        print(f"使用LOD{lod_level}缓存数据...")
-        
-        # 从缓存恢复降采样数据
-        # downsampled_data = (
-        #     cache_data['downsampled_pos'],
-        #     cache_data['downsampled_scale'],
-        #     cache_data['downsampled_rot'],
-        #     cache_data['downsampled_features_dc'],
-        #     cache_data['downsampled_features_rest'],
-        #     cache_data['downsampled_opacity']
-        # )
-        
-        # 创建LOD1系统
-        lod_system = InfoLoDSystem(
-            cell_size=new_cell_size,
-            bucket_stride=bucket_stride,
-            render_sh_degree=render_sh_degree
-        )
-        
-        # 设置降采样后的数据
-        # lod_system.point_data = downsampled_data
-        
-        # 恢复空间分区结果
-        try:
-            any_chunk_id = next(iter(cache_data['chunks_meta'].keys()))
-            world_origin = cache_data['chunks_meta'][any_chunk_id]["world_origin"]
-            cell_size_from_cache = cache_data['chunks_meta'][any_chunk_id]["cell_size"]
-            
-            lod_system.set_partition_data(
-                cache_data['chunks_meta'],
-                cache_data['cpu_tensors'],
-                cache_data['bucket_members'],
-                cache_data['id_mappings'],
-                world_origin,
-                cell_size_from_cache
-            )
-
-            print(f"从缓存恢复LOD{lod_level}系统: {len(cache_data['chunks_meta'])} 个块")
-
-        except Exception as e:
-            print(f"恢复空间分区数据失败，重新计算: {e}")
-            lod_system.setup_spatial_partition()
-        
-        lod_system.setup_render_manager()
-        
-        # downsampled_count = downsampled_data[0].shape[0]
-        # print(f"从缓存加载LOD{lod_level}: {downsampled_count} 个点")
-
-    else:
-        print("no LOD data...")
-        return None
-        
-    return lod_system
-
-def save_partition_cache(cache_filepath, partition_data):
-    """
-    保存空间分区结果到缓存文件
-    
-    Args:
-        cache_filepath: 缓存文件路径
-        partition_data: 分区数据字典
-    """
-    try:
-        with open(cache_filepath, 'wb') as f:
-            pickle.dump(partition_data, f, protocol=pickle.HIGHEST_PROTOCOL)
-        print(f"已保存分区缓存到: {cache_filepath}")
-    except Exception as e:
-        print(f"保存缓存失败: {e}")
-
-def setup_spatial_partition_with_cache(bloom_system, ply_path, cell_size, bucket_stride, exp_scale, z_up, LOD_level=0):
-    """
-    带缓存功能的空间分区设置
-    
-    Args:
-        bloom_system: InfoLoD系统实例（应该已经加载了PLY数据）
-        ply_path: PLY文件路径
-        cell_size: 单元格尺寸
-        bucket_stride: 桶步长
-        exp_scale: 是否进行exp缩放
-        z_up: 是否Z轴向上
-    
-    Returns:
-        是否使用了缓存
-    """
-    # 生成缓存键和文件路径
-    cache_key = generate_cache_key(ply_path, cell_size, bucket_stride, exp_scale, z_up, LOD_level)
-    cache_filepath = get_cache_filepath(cache_key, os.path.dirname(ply_path))
-    print(f"缓存文件路径: {cache_filepath}")
-    # 检查缓存是否存在
-    if os.path.exists(cache_filepath):
-        print("发现空间分区缓存，正在加载...")
-        partition_data = load_partition_cache(cache_filepath)
-        
-        if partition_data is not None:
-            try:
-                # 恢复分区数据到系统中
-                bloom_system.set_partition_data(
-                    partition_data['chunks_meta'],
-                    partition_data['cpu_tensors'], 
-                    partition_data['bucket_members'],
-                    partition_data['id_mappings'],
-                    partition_data['world_origin'],
-                    partition_data['cell_size']
-                )
-                
-                print(f"成功加载缓存: {len(bloom_system.chunks_meta)} 个块, {len(bloom_system.bucket_members)} 个桶")
-                print("point_data:", bloom_system.get_cpu_tensors_point_count())
-                del partition_data
-                return True
-            except Exception as e:
-                print(f"缓存数据格式错误: {e}")
-                print("将重新计算空间分区...")
-    return False
 
 def render_views_with_bloom_lod(cfg, scene_gaussian, image_rendered_dirpath, views_info_list, 
-                               color_correction=False, render_sh_degree=None):
+                               color_correction=False, render_sh_degree=None, cell_size=(0.5, 0.5, 4.0)):
     """
     使用InfoLoD内存管理的render_views函数（原始单级版本）
     """
     print("=== 使用InfoLoD渲染系统 ===")
     monitor_gpu_memory("初始化前")
     
-    cell_size = (0.5, 0.5, 4)
     bucket_stride = 8
-    exp_scale = True
-    z_up = True
-
-    # 确定球谐系数阶数
     if render_sh_degree is None:
-        render_sh_degree = getattr(cfg, 'render_sh_degree', 0)  # 从配置获取，默认为0
-    
-    print(f"渲染球谐阶数设置为: {render_sh_degree}")
+        render_sh_degree = cfg.render_sh_degree
+    bloom_system = create_lod_system(cfg, cell_size, bucket_stride, render_sh_degree, max_level=0)["lod0"]
 
-    # 1. 初始化InfoLoD系统
-    bloom_system = InfoLoDSystem(        
-        cell_size=cell_size,
-        bucket_stride=bucket_stride,
-        render_sh_degree=render_sh_degree  # 传递球谐阶数
-    )
-    # monitor_gpu_memory("InfoLoD系统初始化后")
-    ply_path = os.path.join(cfg.output_dirpath, "point_cloud_merged.ply")
-    used_cache = setup_spatial_partition_with_cache(
-            bloom_system, ply_path, cell_size, bucket_stride, exp_scale, z_up
-    )
-        
-    bloom_system.setup_render_manager()
-    monitor_gpu_memory("空间分区和渲染管理器设置后")
-    
     # 4. 准备渲染
     os.makedirs(image_rendered_dirpath, exist_ok=True)
     
@@ -1292,7 +1084,7 @@ def render_views_with_bloom_lod(cfg, scene_gaussian, image_rendered_dirpath, vie
 
 
 def render_views_with_multilod_bloom(cfg, scene_gaussian, image_rendered_dirpath, views_info_list, 
-                                    color_correction=False,  render_sh_degree=None):
+                                    color_correction=False,  render_sh_degree=None, cell_size=(0.5, 0.5, 4.0)):
     """
     使用多级LOD的InfoLoD内存管理渲染函数 - 每个视角同时渲染LOD0和LOD1
     
@@ -1311,7 +1103,6 @@ def render_views_with_multilod_bloom(cfg, scene_gaussian, image_rendered_dirpath
     """
     print("=== Using Multi-LOD InfoLoD Rendering System (Both LOD0 & LOD1 per view) ===")
     
-    cell_size = (0.5, 0.5, 4)
     bucket_stride = 8
     
     # 确定球谐系数阶数
@@ -1320,10 +1111,7 @@ def render_views_with_multilod_bloom(cfg, scene_gaussian, image_rendered_dirpath
     
     print(f"Rendering SH degree: {render_sh_degree}")
     
-    lod_systems = create_lod_system(
-         cell_size, bucket_stride, render_sh_degree
-    )
-
+    lod_systems = create_lod_system(cfg, cell_size, bucket_stride, render_sh_degree, max_level=1)
     monitor_gpu_memory("Multi-LOD systems created")
     
     # 准备渲染 - 为每个LOD级别创建单独的输出目录
@@ -1346,6 +1134,8 @@ def render_views_with_multilod_bloom(cfg, scene_gaussian, image_rendered_dirpath
         "failed_renders": 0,
         "total_memory_usage": 0,
         "render_times": [],
+        "lod0_renders": 0,
+        "lod1_renders": 0,
         "lod0_render_times": [],
         "lod1_render_times": []
     }
@@ -1556,7 +1346,7 @@ def render_views_async_pipeline(cfg, scene_gaussian, image_rendered_dirpath, vie
     if render_sh_degree is None:
         render_sh_degree = getattr(cfg, 'render_sh_degree', 0)
     
-    lod_systems = create_lod_system(cell_size, bucket_stride, render_sh_degree)
+    lod_systems = create_lod_system(cfg, cell_size, bucket_stride, render_sh_degree)
     if lod_systems is None: return None
     
     budget_config = {
@@ -1821,7 +1611,7 @@ def render_views_with_adaptive_multilod(cfg, scene_gaussian, image_rendered_dirp
     print(f"Frame pipeline mode: {'ON' if frame_pipeline_mode else 'OFF'}")
     
     # Create LOD systems
-    lod_systems = create_lod_system(cell_size, bucket_stride, render_sh_degree)
+    lod_systems = create_lod_system(cfg, cell_size, bucket_stride, render_sh_degree)
     # print(f" total {len(lod_systems)} LOD systems ")
     
     if lod_systems is None:
@@ -2251,25 +2041,9 @@ def render_views_with_adaptive_multilod(cfg, scene_gaussian, image_rendered_dirp
 
         image_rendered = image_rendered.permute(1, 2, 0).cpu().numpy()
 
-        # Temporarily disable color correction and image saving while validating
-        # the pipeline timing metrics; this keeps E2E latency focused on prepare
-        # and render behavior instead of post-processing / disk I/O.
-        # if color_correction:
-        #     image_ref = read_image(prepared["image_filepath"], image_scale=cfg.image_scale)
-        #     image_rendered = color_correct(image_rendered, image_ref)
-        #     del image_ref
-        #
-        # save_start = time.time()
-        # save_path = os.path.join(image_rendered_dirpath, prepared["image_name"])
-        # save_image(image_rendered, save_path)
-        # save_time_ms = (time.time() - save_start) * 1000.0
-        # if prepared["is_timed_frame"]:
-        #     render_stats["save_times_ms"].append(save_time_ms)
-        #     perf_log_file.write(f"{save_time_ms:.3f}\n")
-        #     perf_log_file.flush()
-        # print(f"  Saved rendered image: {save_path}", "idx ", prepared["idx"])
-        # print(f"  [Timing] Save image: {save_time_ms:.2f}ms")
-        save_time_ms = 0.0
+        save_start = time.perf_counter()
+        save_image(image_rendered, os.path.join(image_rendered_dirpath, prepared["image_name"]))
+        save_time_ms = (time.perf_counter() - save_start) * 1000
         if prepared["is_timed_frame"]:
             render_stats["save_times_ms"].append(save_time_ms)
             perf_log_file.write(f"{save_time_ms:.3f}\n")
@@ -2521,15 +2295,19 @@ if __name__ == "__main__":
     parser.add_argument("--optimized_path", "-o", type=str, default="./output/scene", help="Optimized scene directory path")
     parser.add_argument("--train_eval_split", action="store_true", help="Separate train and eval data storage")
     parser.add_argument("--eval_only", action="store_true", help="Only compute metrics for evaluation views")
-    parser.add_argument("--use_cache", action="store_true", help="Use spatial partition cache")
+    parser.add_argument("--use_cache", action="store_true", help="Compatibility flag. Partition caching is automatic.")
     parser.add_argument("--cache_dir", type=str, default=None, help="Cache directory path")
-    parser.add_argument("--render_sh_degree", type=int, default=0, help="Rendering SH degree (0: DC only, 1-3: include higher orders)")
+    parser.add_argument("--render_sh_degree", choices=range(4), type=int, default=0, help="Rendering SH degree (0: DC only, 1-3: include higher orders)")
     parser.add_argument("--use_multilod", action="store_true", help="Use multi-LOD rendering")
     parser.add_argument("--use_adaptive", action="store_true", help="Use adaptive LOD selection strategy")
-    parser.add_argument("--cell_size_x", type=float, default=1.0, help="Cell size in X direction")
-    parser.add_argument("--cell_size_y", type=float, default=1.0, help="Cell size in Y direction")
-    parser.add_argument("--cell_size_z", type=float, default=1.0, help="Cell size in Z direction")
+    parser.add_argument("--cell_size_x", type=float, default=0.5, help="Cell size in X direction")
+    parser.add_argument("--cell_size_y", type=float, default=0.5, help="Cell size in Y direction")
+    parser.add_argument("--cell_size_z", type=float, default=4.0, help="Cell size in Z direction")
     args = parser.parse_args()
+    if args.eval_only and not args.train_eval_split:
+        parser.error("--eval_only requires --train_eval_split")
+    if args.use_multilod and args.use_adaptive:
+        parser.error("Choose either --use_multilod or --use_adaptive")
     
     
     config_filepath = os.path.join(args.optimized_path, "config.yaml")
@@ -2537,6 +2315,9 @@ if __name__ == "__main__":
         cfg = yaml.load(f, Loader=yaml.FullLoader)
     cfg = easydict.EasyDict(cfg)
     cfg.output_dirpath = args.optimized_path
+    cfg.cache_dir = args.cache_dir or os.path.join(cfg.output_dirpath, "cache")
+    if min(args.cell_size_x, args.cell_size_y, args.cell_size_z) <= 0:
+        parser.error("Cell dimensions must be positive")
     
     # Set rendering SH degree
     cfg.render_sh_degree = args.render_sh_degree
@@ -2549,7 +2330,7 @@ if __name__ == "__main__":
     print(f"SH rendering degree: {args.render_sh_degree} ({'DC only' if args.render_sh_degree == 0 else f'includes {args.render_sh_degree} order'})")
     
     if args.use_adaptive:
-        print("Adaptive LOD: Enabled - Two-phase allocation with cost-benefit optimization")
+        print("Adaptive LOD: Enabled - Distance-based selection with a VRAM budget")
         render_mode = "adaptive"
     elif args.use_multilod:
         print("Multi-LOD: Enabled - Dual LOD0 and LOD1 rendering per view")
@@ -2562,30 +2343,9 @@ if __name__ == "__main__":
     from scene.gaussian_model import GaussianModel
     scene_gaussian = GaussianModel(sh_degree = cfg.render_sh_degree)
 
-    postfix_pcd_dirpath = os.path.join(cfg.output_dirpath, "point_cloud.ply")
-    pcd_plypath = os.path.join(cfg.output_dirpath, "point_cloud_merged.ply")
-    
-    # Determine PLY path
-    ply_path = None
-    if os.path.exists(pcd_plypath):
-        ply_path = pcd_plypath
-        print(f"Loading merged PLY file: {pcd_plypath}")
-    elif os.path.exists(postfix_pcd_dirpath):
-        # scene_gaussian.load_blocks_ply(postfix_pcd_dirpath)
-        print(f"Loading block PLY files: {postfix_pcd_dirpath}")
-    else:
-        raise ValueError("Both postfix_pcd_dirpath and merged_pcd_plypath do not exist.")
-    
-    # print("Num Gaussian points:", scene_gaussian.get_xyz.shape[0])
-
     # Construct cell_size from command line arguments
     cell_size = (args.cell_size_x, args.cell_size_y, args.cell_size_z)
     print(f"Cell size: ({cell_size[0]}, {cell_size[1]}, {cell_size[2]})")
-
-    # Set cache directory
-    cache_dir = args.cache_dir if args.use_cache else None
-    if args.use_cache and cache_dir is None:
-        cache_dir = os.path.join(cfg.output_dirpath, "bloom_lod_cache")
 
     # Select rendering function
     if args.use_adaptive:
@@ -2609,68 +2369,25 @@ if __name__ == "__main__":
         eval_rendered_dirpath = os.path.join(cfg.output_dirpath, "render", "eval", f"rendered")
         
         print(f"\nRendering evaluation views (using {render_suffix})...")
-        if args.use_adaptive:
-            eval_stats = render_function(
-                cfg, scene_gaussian, eval_rendered_dirpath, eval_views_info_list, 
-                color_correction=True, render_sh_degree=args.render_sh_degree, cell_size=cell_size
-            )
-        else:
-            eval_stats = render_function(
-                cfg, scene_gaussian, eval_rendered_dirpath, eval_views_info_list, 
-                color_correction=True, render_sh_degree=args.render_sh_degree
-            )
-        
-        if not args.eval_only:
-            # Render training views
-            scene_train = Scene(cfg.scene_dirpath, evaluate=cfg.evaluate, scene_scale=cfg.scene_scale)
-            train_views_info_list = list(scene_train.views_info.values())
-            train_rendered_dirpath = os.path.join(cfg.output_dirpath, "render", "train", f"rendered")
-            
-            print(f"\nRendering training views (using {render_suffix})...")
-            if args.use_adaptive:
-                train_stats = render_function(
-                    cfg, scene_gaussian, train_rendered_dirpath, train_views_info_list,
-                    color_correction=False, render_sh_degree=args.render_sh_degree, cell_size=cell_size
-                )
-            else:
-                train_stats = render_function(
-                    cfg, scene_gaussian, train_rendered_dirpath, train_views_info_list,
-                    color_correction=True, render_sh_degree=args.render_sh_degree
-                )
-    else: 
-        if not args.eval_only:
-            # Render training views
-            scene = Scene(cfg.scene_dirpath, evaluate=cfg.evaluate, scene_scale=cfg.scene_scale)
-            train_views_info_list = [scene.views_info[view_id] for view_id in scene.train_views_id]
-            train_rendered_dirpath = os.path.join(cfg.output_dirpath, "render", "train", f"rendered")
-            
-            print(f"\nRendering training views (using {render_suffix})...")
-            if args.use_adaptive:
-                train_stats = render_function(
-                    cfg, scene_gaussian, train_rendered_dirpath, train_views_info_list,
-                    color_correction=False, render_sh_degree=args.render_sh_degree, cell_size=cell_size
-                )
-            else:
-                train_stats = render_function(
-                    cfg, scene_gaussian, train_rendered_dirpath, train_views_info_list,
-                    color_correction=True, render_sh_degree=args.render_sh_degree
-                )
+        eval_stats = render_function(
+            cfg, scene_gaussian, eval_rendered_dirpath, eval_views_info_list,
+            color_correction=True, render_sh_degree=args.render_sh_degree, cell_size=cell_size
+        )
+        if not eval_stats or not eval_stats["successful_renders"]:
+            raise RuntimeError("No evaluation views rendered")
 
-    print(f"\n=== InfoLoD Rendering Complete ===")
-    print(f"Rendering results saved in *_{render_suffix} directory")
-    
-    if args.use_adaptive:
-        print("Adaptive LOD rendering results:")
-        print("  - Two-phase allocation: distance-based + cost-benefit refinement")
-        print("  - Bandwidth-aware chunk upload")
-        print("  - LRU-based tie-breaking")
-    elif args.use_multilod:
-        print("Dual-LOD rendering results:")
-        print("  - LOD0 images saved in: rendered_dual_lod/lod0/")
-        print("  - LOD1 images saved in: rendered_dual_lod/lod1/")
-    
-    if cache_dir:
-        print(f"Spatial partition cache saved in: {cache_dir}")
-    
-    if args.use_adaptive:
-        print("Adaptive LOD statistics included in output")
+    if not args.eval_only:
+        scene = Scene(cfg.scene_dirpath, evaluate=cfg.evaluate, scene_scale=cfg.scene_scale)
+        ids = scene.views_info if args.train_eval_split else scene.train_views_id
+        train_views_info_list = [scene.views_info[view_id] for view_id in ids]
+        train_rendered_dirpath = os.path.join(cfg.output_dirpath, "render", "train", "rendered")
+        train_stats = render_function(
+            cfg, scene_gaussian, train_rendered_dirpath, train_views_info_list,
+            color_correction=not args.use_adaptive, render_sh_degree=args.render_sh_degree,
+            cell_size=cell_size
+        )
+        if not train_stats or not train_stats["successful_renders"]:
+            raise RuntimeError("No training views rendered")
+
+    print("Rendering results:", os.path.join(cfg.output_dirpath, "render"))
+    print("Spatial partition cache:", cfg.cache_dir)

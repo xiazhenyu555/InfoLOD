@@ -78,10 +78,11 @@ def extract_collision_mesh_from_gs(ply_path, output_mesh_path, opacity_threshold
     
     # 检查 Mesh 是否有效
     if len(mesh.triangles) == 0:
-        print("警告: 生成的 Mesh 没有面片，请尝试增大 alpha 或减小 opacity_threshold")
+        raise ValueError("Mesh has no triangles. Increase alpha or reduce opacity_threshold.")
     else:
         print(f"Mesh 生成成功: {len(mesh.vertices)} 顶点, {len(mesh.triangles)} 面片")
-        o3d.io.write_triangle_mesh(output_mesh_path, mesh)
+        if not o3d.io.write_triangle_mesh(output_mesh_path, mesh):
+            raise OSError(f"Failed to write mesh: {output_mesh_path}")
         print(f"已保存至: {output_mesh_path}")
 
     return output_mesh_path

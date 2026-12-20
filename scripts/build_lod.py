@@ -21,6 +21,8 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from pathlib import Path
+from infolod.partition_cache import partition, atomic_output, file_stamp
 from infolod import InfoLoDSystem
 from infolod.fisher import find_next_best_view
 from gaussian_renderer import render
@@ -30,15 +32,8 @@ from utils.image_utils import  read_image, save_image
 
 from infolod.utils import (
     monitor_gpu_memory,
-    generate_cache_key,
-    get_cache_filepath,
-    save_partition_cache,
-    load_lod1_cache,
-    save_lod1_cache,
     spatial_downsample_gaussians,
     color_correct,
-    load_partition_cache,
-    save_downsampled_data_as_ply,
     save_lod1_ply,
 )
 from infolod.render_utils import (
@@ -563,7 +558,7 @@ def train_downsampled_data_with_virtual_views(base_system, downsampled_ply_path,
     
     # 训练配置 - 参考train.py的设置
     training_config = {
-        'iterations': 5000,           # 训练迭代次数 (参考train.py)
+        'iterations': getattr(cfg, 'lod_iterations', 5000),           # 训练迭代次数 (参考train.py)
         'batch_size': 1,              # 批大小
         'position_lr_init':  0.00000,  # 位置学习率 (参考train.py)0.000006
         'position_lr_final': 0.00000, # 位置学习率最终值0.000006
@@ -634,28 +629,13 @@ def train_downsampled_data_with_virtual_views(base_system, downsampled_ply_path,
     print(f"生成虚拟相机视角... (策略: {view_selection_strategy})")
     monitor_gpu_memory("before virtual camera generation")
     
-    # 检查是否存在预生成的相机位姿文件
-    poses_file = None
-    if cfg is not None and hasattr(cfg, 'output_dirpath'):
-        # 根据 camera_poses_type 参数选择对应的文件
-        poses_filename = f"camera_poses_{camera_poses_type}.txt"
-        poses_file_path = os.path.join(cfg.output_dirpath, poses_filename)
-        if os.path.exists(poses_file_path):
-            poses_file = poses_file_path
-            print(f"使用相机位姿类型: {camera_poses_type}")
-        else:
-            print(f"未找到指定的相机位姿文件: {poses_file_path}")
-    
-    if poses_file is not None:
-        # 从txt文件加载预生成的相机位姿
-        print(f"发现预生成的相机位姿文件，直接加载...")
-        virtual_cameras = load_cameras_from_poses_file(
-            poses_file, 
-            image_size=training_config['image_size'],
-            device="cpu"
-        )
-        print(f"从文件加载了 {len(virtual_cameras)} 个虚拟视角")
-        
+    poses_file = os.path.join(cfg.output_dirpath, f"camera_poses_{camera_poses_type}.txt")
+    virtual_cameras = load_cameras_from_poses_file(
+        poses_file, image_size=training_config['image_size'], device="cpu"
+    )
+    if not virtual_cameras:
+        raise ValueError(f"No valid camera poses in {poses_file}")
+
     # 预创建GT高斯模型以避免每次迭代时重复创建 - 性能优化
     # print("预创建Ground Truth高斯模型...")
     monitor_gpu_memory("before create_gt_gaussian_model")
@@ -852,7 +832,7 @@ def train_downsampled_data_with_virtual_views(base_system, downsampled_ply_path,
         training_info = (
             f"训练完成! 最终损失: {loss_history[-1]:.6f}\n"
             f"损失改进: {loss_history[0]:.6f} -> {loss_history[-1]:.6f} "
-            f"({((loss_history[0]-loss_history[-1])/loss_history[0]*100):.1f}%)\n"
+            f"({((loss_history[0]-loss_history[-1])/max(loss_history[0], 1e-12)*100):.1f}%)\n"
             f"训练后点数: {local_gaussian.get_xyz.shape[0]} (与训练前一致，无稠密化)\n"
         )
         
@@ -1068,96 +1048,27 @@ def create_lod_system(cell_size, bucket_stride, render_sh_degree, cfg=None,
     print(f"Loading PLY data from: {ply_path}")
     lod0_system.load_ply(ply_path, max_sh_degree=3)
     
-    # 尝试使用缓存进行空间分区
-    used_cache = setup_spatial_partition_with_cache(
-        lod0_system, ply_path, cell_size, bucket_stride, True, True
-    )
-    if not used_cache:
-        print("load cache failed, performing normal spatial partition...")
-        lod0_system.setup_spatial_partition()
-        
+    partition(lod0_system, ply_path, cfg.cache_dir, render_sh_degree)
     lod0_system.setup_render_manager()
     lod_systems['lod0'] = lod0_system
-    
-    # 计算场景边界，确定需要多少个LOD层级
-    if lod0_system.point_data is not None:
-        pos = lod0_system.point_data[0]
-        min_bounds = torch.min(pos, dim=0).values.cpu()
-        max_bounds = torch.max(pos, dim=0).values.cpu()
-        scene_size = max_bounds - min_bounds
-        
-        print(f"\n场景尺寸: X={scene_size[0]:.2f}, Y={scene_size[1]:.2f}, Z={scene_size[2]:.2f}")
-        
-        # 计算需要多少层LOD才能让一个cell覆盖整个场景
-        # 取XY方向的最大值作为参考
-        max_scene_extent = max(scene_size[0].item(), scene_size[1].item())
-        
-        lod_level = 1
-        
-        # 循环创建LOD层级，直到cell size可以覆盖整个场景
-        while True:
-            # 计算当前LOD的cell size
-            new_cell_size = ( # 其实用处不大只用来判断是否覆盖整个场景了
-                cell_size[0] * (2 ** lod_level),
-                cell_size[1] * (2 ** lod_level),
-                cell_size[2]  # Z方向保持不变
-            )
-            
-            # 检查是否已经可以覆盖整个场景
-            if new_cell_size[0] >= max_scene_extent and new_cell_size[1] >= max_scene_extent:
-                print(f"\nLOD{lod_level} cell size ({new_cell_size[0]:.2f}, {new_cell_size[1]:.2f}, {new_cell_size[2]:.2f}) "
-                      f"已可覆盖场景 (extent={max_scene_extent:.2f})")
-                print(f"创建LOD{lod_level}后停止")
-                # 创建最后一个LOD
-                print(f"\n=== Creating LOD {lod_level} (Downsampled Resolution) ===")
-                lod_system = create_downsampled_lod(
-                    lod0_system, new_cell_size, bucket_stride, render_sh_degree,
-                    ply_path=ply_path, cfg=cfg, lod_level=lod_level,
-                    view_selection_strategy=view_selection_strategy,
-                    pruning_ratio=pruning_ratio,
-                    scale_dilation_factor=scale_dilation_factor,
-                    experiment_tag=experiment_tag
-                )
-                lod_systems[f'lod{lod_level}'] = lod_system
-                break
-            
-            # 创建当前LOD层级
-            print(f"\n=== Creating LOD {lod_level} (Downsampled Resolution) ===")
-            print(f"Cell size: ({new_cell_size[0]:.2f}, {new_cell_size[1]:.2f}, {new_cell_size[2]:.2f})")
-            
-            lod_system = create_downsampled_lod(
-                lod0_system, new_cell_size, bucket_stride, render_sh_degree,
-                ply_path=ply_path, cfg=cfg, lod_level=lod_level,
-                view_selection_strategy=view_selection_strategy,
-                camera_poses_type=camera_poses_type,
-                pruning_ratio=pruning_ratio,
-                scale_dilation_factor=scale_dilation_factor,
-                experiment_tag=experiment_tag
-            )
-            lod_systems[f'lod{lod_level}'] = lod_system
-            
-            lod_level += 1
-            
-            # 安全检查：防止无限循环（最多创建3层LOD）
-            if lod_level > 2:
-                print(f"\n警告：已创建{lod_level}层LOD，达到最大限制，停止创建")
-                break
-        
-        print(f"\n✅ 总共创建了 {len(lod_systems)} 个LOD层级 (LOD0 到 LOD{lod_level-1})")
-    else:
-        # 如果无法获取场景边界，使用默认的单层LOD1
-        print("\n警告：无法获取场景边界，使用默认的单层LOD1")
-        lod1_cell_size = (cell_size[0] * 2, cell_size[1] * 2, cell_size[2])
-        lod1_system = create_downsampled_lod(
-            lod0_system, lod1_cell_size, bucket_stride, render_sh_degree,
-            ply_path=ply_path, cfg=cfg,
-            view_selection_strategy=view_selection_strategy,
-            pruning_ratio=pruning_ratio,
-            scale_dilation_factor=scale_dilation_factor,
+
+    pos = lod0_system.point_data[0]
+    extent = (pos.max(dim=0).values - pos.min(dim=0).values)[:2].max().item()
+    for level in (1, 2):
+        size = (cell_size[0] * 2**level, cell_size[1] * 2**level, cell_size[2])
+        lod_systems[f'lod{level}'] = create_downsampled_lod(
+            lod0_system, size, bucket_stride, render_sh_degree,
+            ply_path=ply_path, cfg=cfg, lod_level=level,
+            view_selection_strategy=view_selection_strategy, camera_poses_type=camera_poses_type,
+            pruning_ratio=pruning_ratio, scale_dilation_factor=scale_dilation_factor,
             experiment_tag=experiment_tag
         )
-        lod_systems['lod1'] = lod1_system
-    
+        if min(size[:2]) >= extent:
+            break
+    if not _format_experiment_tag(experiment_tag, pruning_ratio, scale_dilation_factor):
+        with atomic_output(Path(cfg.output_dirpath) / "lod_data" / "levels.json") as tmp:
+            tmp.write_text(json.dumps({"max_level": level}))
+    print("Built levels:", ", ".join(lod_systems))
     return lod_systems
 
 
@@ -1201,193 +1112,44 @@ def create_downsampled_lod(base_system, new_cell_size, bucket_stride,
         new_cell_size=new_cell_size,
     )
     
-    # 尝试加载对应LOD层级的缓存
-    cache_data = None
-    cache_data = load_lod1_cache(ply_path, new_cell_size, bucket_stride, lod_level=lod_level)
-
-    # if cache_data is not None:
-    if False:
-        print(f"使用LOD{lod_level}缓存数据...")
-        
-        # # 从缓存恢复降采样数据
-        # downsampled_data = (
-        #     cache_data['downsampled_pos'],
-        #     cache_data['downsampled_scale'],
-        #     cache_data['downsampled_rot'],
-        #     cache_data['downsampled_features_dc'],
-        #     cache_data['downsampled_features_rest'],
-        #     cache_data['downsampled_opacity']
-        # )
-        
-        # 创建LOD系统
-        lod_system = InfoLoDSystem(
-            cell_size=new_cell_size,
-            bucket_stride=bucket_stride,
-            render_sh_degree=render_sh_degree
-        )
-        
-        # 设置降采样后的数据
-        lod_system.point_data = downsampled_data
-        
-        # 恢复空间分区结果
-        try:
-            any_chunk_id = next(iter(cache_data['chunks_meta'].keys()))
-            world_origin = cache_data['chunks_meta'][any_chunk_id]["world_origin"]
-            cell_size_from_cache = cache_data['chunks_meta'][any_chunk_id]["cell_size"]
-            
-            lod_system.set_partition_data(
-                cache_data['chunks_meta'],
-                cache_data['cpu_tensors'],
-                cache_data['bucket_members'],
-                cache_data['id_mappings'],
-                world_origin,
-                cell_size_from_cache
-            )
-            
-            print(f"从缓存恢复LOD{lod_level}系统: {len(cache_data['chunks_meta'])} 个块")
-            
-        except Exception as e:
-            print(f"恢复空间分区数据失败，重新计算: {e}")
-            lod_system.setup_spatial_partition()
-        
-        lod_system.setup_render_manager()
-        
-        downsampled_count = downsampled_data[0].shape[0]
-        print(f"从缓存加载LOD{lod_level}: {downsampled_count} 个点")
-        
+    directory = Path(output_dir)
+    origin_ply = directory / f"origin_lod{lod_level}.ply"
+    optimized = directory / f"optimized_lod{lod_level}.ply"
+    poses = Path(cfg.output_dirpath) / f"camera_poses_{camera_poses_type}.txt"
+    metadata = optimized.with_suffix(".json")
+    inputs = dict(teacher=file_stamp(ply_path), poses=poses.name, pose_stamp=file_stamp(poses),
+                  cells=list(base_system.cell_size), degree=render_sh_degree,
+                  config=file_stamp(Path(cfg.output_dirpath) / "config.yaml"),
+                  pruning=pruning_ratio, dilation=scale_dilation_factor)
+    lod_system = InfoLoDSystem(cell_size=base_system.cell_size, bucket_stride=bucket_stride,
+                               render_sh_degree=render_sh_degree)
+    if optimized.exists() and not cfg.rebuild:
+        if not metadata.exists() or json.loads(metadata.read_text()) != inputs:
+            raise ValueError(f"Unverified or changed inputs for {optimized}. "
+                             "Use --rebuild to replace generated PLYs or choose a new output directory.")
     else:
-        # 创建新的LOD系统
-        lod_system = InfoLoDSystem(
-            cell_size=base_system.cell_size,
-            bucket_stride=bucket_stride,
-            render_sh_degree=render_sh_degree
+        data = spatial_downsample_gaussians(
+            *base_system.point_data, original_cell_size=base_system.cell_size,
+            new_cell_size=base_system.cell_size, lod_level=lod_level,
+            pruning_ratio=pruning_ratio, scale_dilation_factor=scale_dilation_factor
         )
-        
-        # PLY 文件保持原始命名，实验参数记录到输出目录的 txt 中。
-        optimized_name = f"optimized_lod{lod_level}.ply"
-        origin_name = f"origin_lod{lod_level}.ply"
-        optimized_ply_path = os.path.join(output_dir, optimized_name)
-        origin_ply_path = os.path.join(output_dir, origin_name)
-        
-        if not os.path.exists(optimized_ply_path):
-            print(f"未找到 optimized_lod{lod_level}.ply, 开始降采样过程...")
+        save_lod1_ply(data, origin_ply.stem, output_dir)
+        del data
+        lod_system.point_data = train_downsampled_data_with_virtual_views(
+            base_system, str(origin_ply), render_sh_degree, cfg=cfg,
+            view_selection_strategy=view_selection_strategy,
+            camera_poses_type=camera_poses_type, lod_level=lod_level
+        )
+        metadata.unlink(missing_ok=True)
+        save_lod1_ply(lod_system.point_data, optimized.stem, output_dir)
+        with atomic_output(metadata) as tmp:
+            tmp.write_text(json.dumps(inputs, indent=2))
 
-            if not os.path.exists(origin_ply_path):
-                print(f"未找到 origin_lod{lod_level}.ply, 开始生成降采样PLY文件...")
-                
-                if base_system.point_data is None:# 获取原始数据
-                    raise ValueError("Base system must have loaded point data")
-                
-                pos, scale, rot, features_dc, features_rest, opacity = base_system.point_data
-                
-                downsampled_data = spatial_downsample_gaussians(
-                    pos, scale, rot, features_dc, features_rest, opacity, 
-                    original_cell_size=base_system.cell_size,
-                    new_cell_size=base_system.cell_size, lod_level=lod_level,
-                    pruning_ratio=pruning_ratio,
-                    scale_dilation_factor=scale_dilation_factor
-                )
-                
-                # 第一步：保存降采样后的PLY文件到本地
-                downsampled_ply_path = save_lod1_ply(downsampled_data, f"origin_lod{lod_level}", output_dir)
-                print(f"降采样PLY文件已保存到: {downsampled_ply_path}")                
-            else:
-                downsampled_ply_path = origin_ply_path
-                print(f"找到 origin_lod{lod_level}.ply，跳过生成步骤...")
-
-            if True:
-                # 第二步：通过load_ply加载并进行优化训练
-                downsampled_data = train_downsampled_data_with_virtual_views(
-                    base_system, downsampled_ply_path, render_sh_degree, cfg=cfg,
-                    view_selection_strategy=view_selection_strategy,
-                    camera_poses_type=camera_poses_type,lod_level=lod_level
-                )
-                monitor_gpu_memory(f"LOD{lod_level} train_downsampled_data_with_virtual_views done")
-                
-                # 保存优化后的数据
-                save_lod1_ply(downsampled_data, f"optimized_lod{lod_level}", output_dir)
-                lod_system.point_data = downsampled_data
-        else:
-            print(f"找到 optimized_lod{lod_level}.ply，直接加载...")
-            lod_system.load_ply(optimized_ply_path, max_sh_degree=3)
-            downsampled_data = lod_system.point_data
-
-        # with torch.no_grad():            
-        #     # 设置降采样后的数据
-        #     lod_system.setup_spatial_partition()
-        #     lod_system.setup_render_manager()
-
-        #     save_lod1_cache(ply_path, new_cell_size, bucket_stride, downsampled_data, lod_system, lod_level=lod_level)
-
+    origin = next(iter(base_system.chunks_meta.values()))["world_origin"]
+    partition(lod_system, optimized, cfg.cache_dir, render_sh_degree, origin)
+    lod_system.point_data = None
     return lod_system
 
-
-def setup_spatial_partition_with_cache(bloom_system, ply_path, cell_size, bucket_stride, exp_scale, z_up, LOD_level=0):
-    """
-    带缓存功能的空间分区设置
-    
-    Args:
-        bloom_system: InfoLoD系统实例（应该已经加载了PLY数据）
-        ply_path: PLY文件路径
-        cell_size: 单元格尺寸
-        bucket_stride: 桶步长
-        exp_scale: 是否进行exp缩放
-        z_up: 是否Z轴向上
-    
-    Returns:
-        是否使用了缓存
-    """
-    # 生成缓存键和文件路径
-    cache_key = generate_cache_key(ply_path, cell_size, bucket_stride, exp_scale, z_up, LOD_level)
-    cache_filepath = get_cache_filepath(cache_key, os.path.dirname(ply_path))
-    
-    # 检查缓存是否存在
-    if os.path.exists(cache_filepath):
-        print("发现空间分区缓存，正在加载...")
-        partition_data = load_partition_cache(cache_filepath)
-        
-        if partition_data is not None:
-            # 恢复分区数据到系统中
-            bloom_system.set_partition_data(
-                partition_data['chunks_meta'],
-                partition_data['cpu_tensors'], 
-                partition_data['bucket_members'],
-                partition_data['id_mappings'],
-                partition_data['world_origin'],
-                partition_data['cell_size']
-            )
-            
-            print(f"成功加载缓存: {len(bloom_system.chunks_meta)} 个块, {len(bloom_system.bucket_members)} 个桶")
-            print("point num ",bloom_system.get_cpu_tensors_point_count())
-            # bloom_system.save_cpu_tensors_to_ply(os.path.join(os.path.dirname(ply_path),f"cached_partition_LOD{LOD_level}.ply"))
-            return True
-
-    # 缓存不存在或加载失败，重新计算分区
-    # 注意：PLY数据应该在调用此函数前已经加载
-    if bloom_system.point_data is None:
-        print(f"PLY数据未加载，正在从文件加载: {ply_path}")
-        bloom_system.load_ply(ply_path, max_sh_degree=3)
-    print(f"can't load cache_filepath from {cache_filepath}, performing normal spatial partition...")
-    bloom_system.setup_spatial_partition()
-    
-    any_chunk_id = next(iter(bloom_system.chunks_meta.keys()))
-    world_origin = bloom_system.chunks_meta[any_chunk_id]["world_origin"]
-    cell_size_from_meta = bloom_system.chunks_meta[any_chunk_id]["cell_size"]
-    
-    # 保存新计算的分区结果到缓存（不保存函数对象
-    partition_data = {
-        'chunks_meta': bloom_system.chunks_meta,
-        'cpu_tensors': bloom_system.cpu_tensors,
-        'bucket_members': bloom_system.bucket_members,
-        'id_mappings': bloom_system.id_mappings,
-        'world_origin': world_origin,  # 保存参数而不是函数
-        'cell_size': cell_size_from_meta,         # 保存参数而不是函数
-        'cache_version': '1.0',  # 添加版本信息
-        'created_time': os.path.getmtime(ply_path) if os.path.exists(ply_path) else 0
-    }
-    
-    save_partition_cache(cache_filepath, partition_data)
-    return True
 
 def create_lod(cfg, render_sh_degree=None, cell_size=(0.5, 0.5, 4), camera_poses_type="bfs",
                pruning_ratio=None, scale_dilation_factor=None, experiment_tag=None):
@@ -1438,20 +1200,30 @@ if __name__ == "__main__":
     parser.add_argument("--train_eval_split", action="store_true", help="训练和评估数据分开存储")
     parser.add_argument("--eval_only", action="store_true", help="只计算评估视角的指标")
     parser.add_argument("--cache_dir", type=str, default=None, help="缓存目录路径")
-    parser.add_argument("--render_sh_degree", type=int, default=0, help="渲染球谐系数阶数 (0: 仅DC分量, 1-3: 包含高阶系数)")
+    parser.add_argument("--render_sh_degree", choices=range(4), type=int, default=0, help="渲染球谐系数阶数 (0: 仅DC分量, 1-3: 包含高阶系数)")
     parser.add_argument("--cell_size_x", type=float, default=0.5, help="Cell尺寸X分量 (默认: 0.5)")
     parser.add_argument("--cell_size_y", type=float, default=0.5, help="Cell尺寸Y分量 (默认: 0.5)")
     parser.add_argument("--cell_size_z", type=float, default=4.0, help="Cell尺寸Z分量 (默认: 4.0)")
     parser.add_argument("--camera_poses_type", type=str, default="bfs", 
                         choices=["bfs", "uniform", "random","colmap"],
                         help="相机位姿文件类型 (bfs: BFS自适应采样, uniform: 均匀网格采样, random: 随机采样)")
+    parser.add_argument("--rebuild", action="store_true", help="Replace generated LoD PLYs")
     args = parser.parse_args()
+    poses = Path(args.optimized_path) / f"camera_poses_{args.camera_poses_type}.txt"
+    if not poses.is_file():
+        parser.error(f"Missing {poses}. Generate camera poses before building LoDs.")
     
     config_filepath = os.path.join(args.optimized_path, "config.yaml")
     with open(config_filepath, "rb") as f:
         cfg = yaml.load(f, Loader=yaml.FullLoader)
     cfg = easydict.EasyDict(cfg)
     cfg.output_dirpath = args.optimized_path
+    if getattr(cfg, "lod_iterations", 5000) < 1:
+        parser.error("lod_iterations must be positive")
+    cfg.rebuild = args.rebuild
+    cfg.cache_dir = args.cache_dir or os.path.join(cfg.output_dirpath, "cache")
+    if min(args.cell_size_x, args.cell_size_y, args.cell_size_z) <= 0:
+        parser.error("Cell dimensions must be positive")
     
     # 设置渲染球谐阶数
     cfg.render_sh_degree = args.render_sh_degree

@@ -461,11 +461,15 @@ def main():
     parser.add_argument('--no_ground_plane_fit', action='store_true',
                         help="关闭地面主平面拟合，直接使用 --up_axis 指定的坐标轴方向（默认会拟合碰撞网格地面法线）")
 
-    args = parser.parse_args()
+    # argparse treats a standalone -z as an option. Accept the old README syntax too.
+    argv = sys.argv[1:]
+    for i in range(len(argv) - 2, -1, -1):
+        if argv[i:i + 2] == ["--up_axis", "-z"]:
+            argv[i:i + 2] = ["--up_axis=-z"]
+    args = parser.parse_args(argv)
     
     if not os.path.exists(args.mesh_file):
-        print("Error: Mesh file not found.")
-        return
+        parser.error(f"Mesh file not found: {args.mesh_file}")
 
     min_bounds, max_bounds, gaussians = load_gaussian_ply(args.ply_file)
     height_scanner = HeightScanner(
@@ -498,6 +502,8 @@ def main():
             all_ids.append(global_counter)
             global_counter += 1
             
+    if not all_cameras:
+        parser.error("No camera poses generated. Check scene bounds and sampling parameters.")
     os.makedirs(args.output_dir, exist_ok=True)
     # save_path = os.path.join(args.output_dir, "camera_poses_bfs_wo_increase.txt")
     save_path = os.path.join(args.output_dir, "camera_poses_bfs.txt")

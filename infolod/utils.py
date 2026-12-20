@@ -4,8 +4,7 @@ InfoLoD 工具函数模块
 """
 
 import os
-import pickle
-import hashlib
+from .partition_cache import atomic_output
 import numpy as np
 import torch
 
@@ -48,185 +47,6 @@ def clear_cuda_cache_aggressively():
         # 强制Python垃圾回收
         import gc
         gc.collect()
-
-
-
-def generate_cache_key(ply_path, cell_size, bucket_stride, exp_scale, z_up, lod_level=None):
-    """
-    生成缓存键
-
-    Args:
-        ply_path: PLY文件路径
-        cell_size: 单元格尺寸
-        bucket_stride: 桶步长
-        exp_scale: 是否进行exp缩放
-        z_up: 是否Z轴向上
-        lod_level: LOD级别 (0: 原始, 1: 降采样)
-
-    Returns:
-        缓存键字符串
-    """
-    key = f"{ply_path}_{cell_size}_{bucket_stride}_{exp_scale}_{z_up}_lod{lod_level}"
-    return hashlib.md5(key.encode()).hexdigest()
-
-
-def get_cache_filepath(cache_key,file_dir):
-    """
-    获取缓存文件路径
-
-    Args:
-        cache_key: 缓存键
-
-    Returns:
-        缓存文件路径
-    """
-    cache_dir = os.path.join(file_dir, "cache")
-    os.makedirs(cache_dir, exist_ok=True)
-    return os.path.join(cache_dir, f"{cache_key}.pkl")
-
-
-def save_partition_cache(cache_filepath, partition_data):
-    """
-    保存空间分区缓存
-    
-    Args:
-        cache_filepath: 缓存文件路径
-        partition_data: 要保存的分区数据
-    """
-    try:
-        with open(cache_filepath, 'wb') as f:
-            pickle.dump(partition_data, f)
-        print(f"分区缓存已保存: {cache_filepath}")
-    except Exception as e:
-        print(f"保存分区缓存失败: {e}")
-
-
-def load_partition_cache(cache_filepath):
-    """
-    加载空间分区缓存
-    
-    Args:
-        cache_filepath: 缓存文件路径
-    
-    Returns:
-        dict or None: 加载的分区数据，失败则返回None
-    """
-    try:
-        if not os.path.exists(cache_filepath):
-            print(f"缓存文件不存在: {cache_filepath}")
-            return None
-        
-        with open(cache_filepath, 'rb') as f:
-            partition_data = pickle.load(f)
-        
-        print(f"成功从缓存加载分区数据: {cache_filepath}")
-        return partition_data
-    except Exception as e:
-        print(f"加载缓存失败: {e}")
-        return None
-
-
-def save_lod1_cache(ply_path, cell_size, bucket_stride, downsampled_data, lod1_system,lod_level=None):
-    """
-    保存LOD1的缓存数据，包括降采样的点云和空间分区结果
-    
-    Args:
-        ply_path: 原始PLY文件路径
-        cell_size: LOD1的cell尺寸
-        bucket_stride: 桶步长
-        downsampled_data: 降采样后的点云数据
-        lod1_system: LOD1系统实例
-    """
-    try:
-        print(f"Save LOD{lod_level} cache")
-        # 生成LOD1缓存键和路径
-        cache_key = generate_cache_key(ply_path, cell_size, bucket_stride, True, True, lod_level=lod_level)
-        cache_filepath = get_cache_filepath(cache_key, os.path.dirname(ply_path))
-        
-        # 准备缓存数据
-        cache_data = {
-            # 降采样的点云数据
-            # 'downsampled_pos': downsampled_data[0],
-            # 'downsampled_scale': downsampled_data[1], 
-            # 'downsampled_rot': downsampled_data[2],
-            # 'downsampled_features_dc': downsampled_data[3],
-            # 'downsampled_features_rest': downsampled_data[4],
-            # 'downsampled_opacity': downsampled_data[5],
-            
-            # 空间分区结果
-            'chunks_meta': lod1_system.chunks_meta,
-            'cpu_tensors': lod1_system.cpu_tensors,
-            'bucket_members': lod1_system.bucket_members,
-            'id_mappings': lod1_system.id_mappings,
-            
-            # 元数据
-            'lod_level': lod_level,
-            'original_cell_size': (0.5, 0.5, 4),  # LOD0的cell尺寸
-            'lod1_cell_size': cell_size,
-            'cache_version': '1.1',
-            'created_time': os.path.getmtime(ply_path) if os.path.exists(ply_path) else 0
-        }
-        
-        # 保存缓存文件
-        with open(cache_filepath, 'wb') as f:
-            pickle.dump(cache_data, f, protocol=pickle.HIGHEST_PROTOCOL)
-        
-        print(f"LOD{lod_level}缓存已保存: {cache_filepath}")
-        print(f"缓存包含: {downsampled_data[0].shape[0]} 个降采样点")
-        
-    except Exception as e:
-        print(f"保存LOD{lod_level}缓存失败: {e}")
-
-
-def load_lod1_cache(ply_path, cell_size, bucket_stride, lod_level=1):
-    """
-    加载LOD1缓存数据
-    
-    Args:
-        ply_path: 原始PLY文件路径
-        cell_size: LOD1的cell尺寸
-        bucket_stride: 桶步长
-    
-    Returns:
-        缓存数据字典或None
-    """
-    print(f"Load LOD{lod_level} cache")
-    # try:
-    cache_key = generate_cache_key(ply_path, cell_size, bucket_stride, True, True, lod_level=lod_level)
-    cache_filepath = get_cache_filepath(cache_key, os.path.dirname(ply_path))
-    
-    print(f"LOD{lod_level}缓存路径: {cache_filepath}")
-    
-    if not os.path.exists(cache_filepath):
-        print(f"LOD{lod_level}缓存文件不存在: {cache_filepath}")
-        return None
-    
-    # 检查缓存文件时间戳
-    if os.path.exists(ply_path):
-        cache_time = os.path.getmtime(cache_filepath)
-        ply_time = os.path.getmtime(ply_path)
-        if cache_time < ply_time:
-            print(f"LOD{lod_level}缓存文件过期，需要重新生成")
-            return None
-    
-    with open(cache_filepath, 'rb') as f:
-        cache_data = pickle.load(f)
-    
-    # 验证缓存版本和结构
-    if cache_data.get('cache_version') != '1.1':
-        print(f"LOD{lod_level}缓存版本不匹配，需要重新生成")
-        return None
-
-    if cache_data.get('lod_level') != lod_level:
-        print(f"缓存LOD级别不匹配",f"{cache_data.get('lod_level')} != {lod_level} ")
-        return None
-
-    # print(f"成功加载LOD{lod_level}缓存: {cache_data['downsampled_pos'].shape[0]} 个点")
-    return cache_data
-        
-    # except Exception as e:
-    #     print(f"加载LOD1缓存失败: {e}")
-    #     return None
 
 
 
@@ -463,13 +283,6 @@ def save_lod1_ply(downsampled_data, LOD_name, output_dir =None):
         # 构建输出文件名
         lod1_ply_path = os.path.join(output_dir, f"{LOD_name}.ply")
         
-        if os.path.exists(lod1_ply_path):
-            print(f"have saved {lod1_ply_path}")
-            return lod1_ply_path
-    
-        os.makedirs(output_dir, exist_ok=True)
-        
-        
         from scene.gaussian_model import GaussianModel
         temp_gaussian = GaussianModel(3)
         temp_gaussian._xyz = pos
@@ -479,11 +292,11 @@ def save_lod1_ply(downsampled_data, LOD_name, output_dir =None):
         temp_gaussian._features_rest = features_rest
         temp_gaussian._opacity = opacity
         
-        temp_gaussian.save_ply(lod1_ply_path)
+        with atomic_output(lod1_ply_path) as tmp:
+            temp_gaussian.save_ply(str(tmp))
         print(f"LOD PLY文件已保存: {lod1_ply_path}")
         
         return lod1_ply_path
         
     except Exception as e:
-        print(f"保存LOD1 PLY文件失败: {e}")
-        return None
+        raise RuntimeError(f"Failed to save {LOD_name}.ply") from e
