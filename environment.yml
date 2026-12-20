@@ -1,0 +1,30 @@
+name: infolod
+channels:
+  - pytorch
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10.15
+  - pip=22.3.1
+  - cudatoolkit=11.6
+  - pytorch=1.12.1
+  - torchaudio=0.12.1
+  - torchvision=0.13.1
+  - tqdm
+  - pip:
+    - numpy<2
+    - scipy
+    - plyfile
+    - pyyaml
+    - easydict
+    - numba
+    - pillow
+    - trimesh
+    - embreex
+    - open3d
+    - matplotlib
+    - opencv-python
+    - joblib
+    - submodules/diff-gaussian-rasterization
+    - submodules/simple-knn
+    - submodules/fused-ssim

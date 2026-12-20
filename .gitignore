@@ -1,0 +1,49 @@
+# Datasets and generated results
+data/
+datasets/
+output/
+cache/
+logs/
+*.log
+
+# Large 3D assets and reconstructed models
+*.ply
+*.obj
+*.pth
+*.pt
+*.ckpt
+*.checkpoint
+*.safetensors
+*.bin
+*.npy
+*.npz
+models/
+checkpoints/
+
+# Python cache and compiled files
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.o
+build/
+*.egg-info/
+
+# IDE and OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Environments and temporary files
+.env
+.venv/
+env/
+venv/
+tmp/
+temp/
+*.tmp
+*.bak
