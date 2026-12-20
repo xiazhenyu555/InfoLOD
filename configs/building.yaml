@@ -9,7 +9,7 @@ image_scale: 0.25
 
 # scene partition params
 expand_ratio: 0.05
-vertical_axis: "y"
+vertical_axis: "z"
 max_tree_depth: 2
 num_points_thresh: 300000
 cover_ratio_thresh: 0.3

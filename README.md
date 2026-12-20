@@ -4,9 +4,15 @@
 
 Zhenyu Xia, Pengcheng Han, Lin Chen, Shuhui Bu
 
+*IEEE Transactions on Visualization and Computer Graphics (TVCG), vol. 32, no. 12, pp. 9904–9917, 2026* · [DOI: 10.1109/TVCG.2026.3725300](https://doi.org/10.1109/TVCG.2026.3725300)
+
+![InfoLoD overview](assets/images/teaser.png)
+
 This repository is the official implementation of InfoLoD. Starting from a pre-trained 3D Gaussian Splatting (3DGS) model — without any original training images — InfoLoD builds a hierarchical LoD representation with Fisher-guided pseudo viewpoints and renders it with budget-aware out-of-core streaming.
 
 ## Pipeline
+
+![InfoLoD pipeline](assets/images/pipeline.png)
 
 The code is organized around the three stages of the paper:
 
@@ -16,6 +22,8 @@ The code is organized around the three stages of the paper:
    `scripts/build_lod.py` partitions the scene into spatial cells, downsamples Gaussians per cell (`infolod/`), and distills each LoD level from the pre-trained teacher using the generated views.
 3. **Stage 3 — Budget-aware streaming rendering**
    `scripts/render_lod.py` manages GPU chunks with a spatio-temporal working set and adaptive LoD selection under a VRAM budget (`infolod/render_manager.py`, `memory_pool.py`, `spatial_partition.py`).
+
+![Fisher-guided data-free distillation](assets/images/fisher_guided_views.png)
 
 ## Repository layout
 
@@ -28,6 +36,7 @@ The code is organized around the three stages of the paper:
 │   ├── build_lod.py               # Stage 2: hierarchical LoD construction
 │   ├── render_lod.py              # Stage 3: adaptive streaming rendering
 │   └── visualize_cameras.py       # Optional camera pose visualization
+├── assets/images/              # Figures used in this README
 ├── configs/                    # Scene configs and per-scene LoD parameters
 ├── gaussian_renderer/          # Rendering entry point (based on 3DGS)
 ├── scene/                      # Scene and Gaussian model utilities (based on 3DGS)
@@ -102,10 +111,20 @@ python scripts/generate_views.py \
   --output_dir output/rubble/ \
   --low_h -1.5 --high_h -3.0 \
   --low_iter 400 --high_iter 200 \
-  --increase_radius 15
+  --increase_radius 15 \
+  --up_axis -z
 ```
 
 The resulting poses are saved to `output/rubble/camera_poses_bfs.txt`.
+
+### Camera up direction and ground plane (`--up_axis`)
+
+`scripts/generate_views.py` fits the main ground plane of the collision mesh with RANSAC and uses its normal as the vertical axis (`up_vec`), so camera height and viewing direction are perpendicular to the scene ground plane rather than assuming the ground is exactly parallel to the world XY plane. The fitted normal is then oriented by `--up_axis`:
+
+- `--up_axis -z`: choose the normal pointing toward -Z (Z-down; camera sits on the -Z side and looks toward +Z). Used by Rubble, Building and NWPU.
+- `--up_axis +z`: choose the normal pointing toward +Z (Z-up; camera sits on the +Z side and looks toward -Z). Used by MatrixCity.
+
+These are the conventions of the scenes used in the paper, but a COLMAP-derived scene may have a different Z direction depending on how it was aligned. Always check the actual scene coordinates; do **not** infer the up direction from the average face-normal sign of the collision mesh (mesh normals depend on reconstruction/triangulation and are unrelated to the world axis convention). The default is `-z`; pass `+z` for Z-up scenes such as MatrixCity. If you prefer using the raw coordinate axis without plane fitting, pass `--no_ground_plane_fit`.
 
 ### Step 3 — Stage 2: LoD hierarchy construction
 
@@ -131,6 +150,23 @@ Rendered images are written under `output/rubble/render/`. Remove `--use_adaptiv
 
 The streaming VRAM budget is configured in `infolod/config.py` (`VRAM_BUDGET_MB`).
 
+### Spherical harmonics degree
+
+`--render_sh_degree` controls the order of spherical harmonics (SH) used during LoD construction and rendering. The code supports degree `0` to `3`:
+
+- Default CLI value: `0` (DC component only, lowest memory usage). This also matches `DEFAULT_RENDER_SH_DEGREE = 0` in `infolod/config.py`.
+- Paper setting: `3` (full 3rd-order SH, 16 coefficients in total: 1 DC + 15 higher-order coefficients).
+- Maximum supported degree: `3` (`MAX_SH_DEGREE = 3`).
+
+The paper experiments use degree 3, so pass `--render_sh_degree 3` explicitly to both Stage 2 and Stage 3 (also recorded as `render_sh_degree: 3` in `configs/lod_params.yaml`):
+
+```bash
+python scripts/build_lod.py -o output/rubble/ --render_sh_degree 3 ...
+python scripts/render_lod.py -o output/rubble/ --render_sh_degree 3 --use_adaptive ...
+```
+
+Without this argument, rendering falls back to degree 0 and uses only the SH DC term (lower VRAM, different appearance). The fallback `getattr(cfg, 'render_sh_degree', 3)` inside some rendering functions is never used by the CLI entry points, because the CLI always sets `cfg.render_sh_degree = args.render_sh_degree`.
+
 ### Optional — Visualize camera poses
 
 ```bash
@@ -143,12 +179,14 @@ python scripts/visualize_cameras.py \
 
 Reference parameters for the four scenes in the paper are listed in `configs/lod_params.yaml`:
 
-| Scene | low_h | high_h | low_iter | high_iter | increase_radius | cell_size (x, y, z) |
-|---|---|---|---|---|---|---|
-| Rubble | -1.5 | -3.0 | 400 | 200 | 15 | 0.5, 0.5, 0.5 |
-| Building | -1.5 | -3.0 | 400 | 250 | 15 | 0.5, 0.5, 0.5 |
-| MatrixCity | 1.0 | 2.0 | 2000 | 2000 | 20 | 0.5, 0.5, 0.5 |
-| NWPU | -1.5 | -3.0 | 200 | 100 | 5 | 0.5, 0.5, 4.0 |
+| Scene | low_h | high_h | low_iter | high_iter | increase_radius | cell_size (x, y, z) | up_axis |
+|---|---|---|---|---|---|---|---|
+| Rubble | -1.5 | -3.0 | 400 | 200 | 15 | 0.5, 0.5, 0.5 | `-z` |
+| Building | -1.5 | -3.0 | 400 | 250 | 15 | 0.5, 0.5, 0.5 | `-z` |
+| MatrixCity | 1.0 | 2.0 | 2000 | 2000 | 20 | 0.5, 0.5, 0.5 | `+z` |
+| NWPU | -1.5 | -3.0 | 200 | 100 | 5 | 0.5, 0.5, 4.0 | `-z` |
+
+> **Note:** These values are reference settings from the processed scenes used in the paper. A COLMAP reconstruction may have a different world scale and even a different sign of the Z axis depending on how it was aligned. In particular, `low_h`, `high_h`, `cell_size`, `increase_radius`, and `up_axis` are tied to the actual scene scale and coordinate convention. Camera heights are measured along the ground-plane normal fitted from the collision mesh, so `low_h`, `high_h`, and `cell_size` should be consistent with the actual scene scale (check the point-cloud bounds). Treat `configs/lod_params.yaml` as a starting point and adjust the values for your own scene.
 
 The `configs/<scene>.yaml` files contain the corresponding scene configuration templates. Update `scene_dirpath` to point to your local dataset before running Stage 3.
 
@@ -167,11 +205,16 @@ Chinese technical documents from the development of the method are kept under `d
 If you find this work useful, please cite:
 
 ```bibtex
-@article{xia2026infolod,
-  title={InfoLoD: Training-Data-Free Hierarchical 3D Gaussian Splatting via Fisher-Guided View Synthesis},
+@ARTICLE{11659125,
   author={Xia, Zhenyu and Han, Pengcheng and Chen, Lin and Bu, Shuhui},
-  journal={arXiv preprint},
-  year={2026}
+  journal={IEEE Transactions on Visualization and Computer Graphics},
+  title={InfoLoD: Training-Data-Free Hierarchical 3D Gaussian Splatting via Fisher-Guided View Synthesis},
+  year={2026},
+  volume={32},
+  number={12},
+  pages={9904-9917},
+  keywords={Rendering (computer graphics);Visualization;Memory;Modeling;Cameras;Graphics processing units;Training;Optimization;Timing;PSNR;3D Gaussian Splatting;Level-of-Detail;data-free distillation;Fisher information;budget-aware rendering},
+  doi={10.1109/TVCG.2026.3725300}
 }
 ```
 

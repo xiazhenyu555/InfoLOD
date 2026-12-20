@@ -31,35 +31,127 @@ except ImportError as e:
 
 # ... [HeightScanner 类保持不变] ...
 class HeightScanner:
-    def __init__(self, mesh_path):
+    def __init__(self, mesh_path, up_axis="-z", fit_ground_plane=True):
         print(f"正在加载碰撞网格: {mesh_path} ...")
         self.mesh = trimesh.load(mesh_path, force='mesh')
-        self.up_vec, self.gravity_vec = self._detect_orientation()
         self.intersector = trimesh.ray.ray_pyembree.RayMeshIntersector(self.mesh)
         self.bounds = self.mesh.bounds
         self.avg_z = np.mean(self.mesh.vertices[:, 2])
-        print(f"场景平均高度 (Avg Z) = {self.avg_z:.2f}", "up_vec =", self.up_vec)
 
-    def _detect_orientation(self):
-        normals = self.mesh.face_normals
-        avg_normal = np.mean(normals, axis=0)
-        if avg_normal[2] >= 0:
-            return np.array([0.0, 0.0, 1.0]), np.array([0.0, 0.0, -1.0])
+        coarse_up = self._coarse_up(up_axis)
+        self.up_vec, fit_info = self._resolve_orientation(up_axis, coarse_up, fit_ground_plane)
+        self.gravity_vec = -self.up_vec
+        self.plane_u, self.plane_v = self._make_plane_basis(self.up_vec)
+        self.avg_height = float(np.mean(self.mesh.vertices @ self.up_vec))
+        ray_span = np.linalg.norm(self.bounds[1] - self.bounds[0]) * 10.0 + 100.0
+        self.ray_span = ray_span
+        print(
+            f"场景平均高度 (Avg Z) = {self.avg_z:.2f}",
+            "up_vec =", np.round(self.up_vec, 5),
+            f"({fit_info})",
+        )
+
+    def _coarse_up(self, up_axis):
+        if up_axis == "+z":
+            return np.array([0.0, 0.0, 1.0])
+        if up_axis == "-z":
+            return np.array([0.0, 0.0, -1.0])
+        raise ValueError(f"Unsupported up_axis: {up_axis}. Use '+z' (Z-up) or '-z' (Z-down).")
+
+    def _fit_ground_plane_normal(self, coarse_up, tol_ratio=0.01, iters=300, max_samples=30000, seed=0):
+        """用 RANSAC 在碰撞网格上拟合地面主平面，返回与 coarse_up 同向的单位法线。"""
+        rng = np.random.default_rng(seed)
+        vertices = np.asarray(self.mesh.vertices, dtype=np.float64)
+        if len(vertices) < 3:
+            return coarse_up.copy(), False
+
+        centers = np.asarray(self.mesh.triangles_center, dtype=np.float64)
+        areas = np.asarray(self.mesh.area_faces, dtype=np.float64)
+        if len(centers) >= 3 and areas.sum() > 0:
+            weights = areas / areas.sum()
+            n_sample = min(len(centers), max_samples)
+            # 无放回按面积加权采样，避免大面片重复导致过拟合
+            sample_idx = rng.choice(len(centers), size=n_sample, replace=False, p=weights)
+            points = centers[sample_idx]
         else:
-            return np.array([0.0, 0.0, -1.0]), np.array([0.0, 0.0, 1.0])
+            n_sample = min(len(vertices), max_samples)
+            points = vertices[rng.choice(len(vertices), size=n_sample, replace=False)]
 
-    def get_safe_surface_height(self, x, y):
-        if self.up_vec[2] > 0: start_z = self.bounds[1][2] + 100.0
-        else: start_z = self.bounds[0][2] - 100.0
-        ray_origins = np.array([[x, y, start_z]])
-        ray_directions = np.array([self.gravity_vec])
+        diag = np.linalg.norm(self.bounds[1] - self.bounds[0])
+        tol = max(diag * tol_ratio, 1e-6)
+        best = None
+        for _ in range(iters):
+            tri = points[rng.choice(len(points), 3, replace=False)]
+            normal = np.cross(tri[1] - tri[0], tri[2] - tri[0])
+            norm = np.linalg.norm(normal)
+            if norm < 1e-12:
+                continue
+            normal = normal / norm
+            offset = -normal @ tri[0]
+            inliers = np.abs(points @ normal + offset) < tol
+            count = int(inliers.sum())
+            if best is None or count > best[0]:
+                best = (count, normal, inliers)
+
+        if best is None or best[0] < max(3, int(0.05 * len(points))):
+            return coarse_up.copy(), False
+
+        inlier_points = points[best[2]]
+        centroid = inlier_points.mean(axis=0)
+        _, _, vt = np.linalg.svd(inlier_points - centroid, full_matrices=False)
+        normal = vt[-1]
+        normal = normal / (np.linalg.norm(normal) + 1e-12)
+        if np.dot(normal, coarse_up) < 0:
+            normal = -normal
+        # 如果拟合出来的平面几乎是竖直面，说明没有拟合到地面，安全回退
+        if abs(np.dot(normal, coarse_up)) < 0.5:
+            print("警告: 拟合平面与竖直轴夹角过大，回退到 --up_axis 指定的坐标轴方向")
+            return coarse_up.copy(), False
+        return normal, True
+
+    def _resolve_orientation(self, up_axis, coarse_up, fit_ground_plane):
+        if fit_ground_plane:
+            normal, ok = self._fit_ground_plane_normal(coarse_up)
+            if ok:
+                angle = np.degrees(np.arccos(np.clip(abs(np.dot(normal, coarse_up)), 0.0, 1.0)))
+                return normal, f"ground-plane fit, {angle:.2f} deg from {up_axis} axis"
+            print("警告: 地面平面拟合失败，回退到 --up_axis 指定的坐标轴方向")
+        return coarse_up.copy(), f"axis-only ({up_axis})"
+
+    @staticmethod
+    def _make_plane_basis(up_vec):
+        up_vec = up_vec / (np.linalg.norm(up_vec) + 1e-12)
+        ref = np.array([1.0, 0.0, 0.0])
+        if abs(np.dot(up_vec, ref)) > 0.9:
+            ref = np.array([0.0, 1.0, 0.0])
+        u = ref - np.dot(ref, up_vec) * up_vec
+        u = u / (np.linalg.norm(u) + 1e-12)
+        v = np.cross(up_vec, u)
+        v = v / (np.linalg.norm(v) + 1e-12)
+        return u, v
+
+    def get_safe_surface_point(self, x, y):
+        base = np.array([x, y, self.avg_z], dtype=np.float64)
+        ray_origin = base + self.up_vec * self.ray_span
+        ray_origins = ray_origin.reshape(1, 3)
+        ray_directions = self.gravity_vec.reshape(1, 3)
         locations, _, _ = self.intersector.intersects_location(
             ray_origins=ray_origins, ray_directions=ray_directions, multiple_hits=True)
-        if len(locations) == 0: return False, -9999.0
-        hit_z_values = locations[:, 2]
-        if self.up_vec[2] > 0: final_z = max(np.max(hit_z_values), self.avg_z)
-        else: final_z = min(np.min(hit_z_values), self.avg_z)
-        return True, final_z
+        if len(locations) == 0:
+            return False, base
+
+        hit_heights = locations @ self.up_vec
+        top_idx = int(np.argmax(hit_heights))
+        top_point = np.asarray(locations[top_idx], dtype=np.float64)
+        top_height = float(hit_heights[top_idx])
+        # 保底：低于平均高度太多（低洼/空洞）时，拉回到平均高度平面
+        if top_height < self.avg_height:
+            top_point = top_point + self.up_vec * (self.avg_height - top_height)
+        return True, top_point
+
+    def get_safe_surface_height(self, x, y):
+        ok, point = self.get_safe_surface_point(x, y)
+        return ok, float(point[2])
 
 # ... [辅助函数保持不变] ...
 def extract_camera_position(camera):
@@ -89,9 +181,9 @@ def load_gaussian_ply(ply_path):
 
 
 def resolve_seed_position(height_scanner, x, y, scene_size):
-    is_hit, surf_z = height_scanner.get_safe_surface_height(x, y)
+    is_hit, surf_point = height_scanner.get_safe_surface_point(x, y)
     if is_hit:
-        return x, y, surf_z, 'direct'
+        return surf_point[0], surf_point[1], surf_point[2], 'direct'
 
     search_radius = max(scene_size[0].item(), scene_size[1].item()) * 0.05
     ring_count = 3
@@ -103,19 +195,23 @@ def resolve_seed_position(height_scanner, x, y, scene_size):
         for angle in np.linspace(0.0, 2.0 * np.pi, angle_count, endpoint=False):
             cand_x = x + radius * np.cos(angle)
             cand_y = y + radius * np.sin(angle)
-            is_hit, cand_z = height_scanner.get_safe_surface_height(cand_x, cand_y)
+            is_hit, cand_point = height_scanner.get_safe_surface_point(cand_x, cand_y)
             if not is_hit:
                 continue
 
-            distance_sq = (cand_x - x) ** 2 + (cand_y - y) ** 2
+            distance_sq = (cand_point[0] - x) ** 2 + (cand_point[1] - y) ** 2
             if best_candidate is None or distance_sq < best_candidate[0]:
-                best_candidate = (distance_sq, cand_x, cand_y, cand_z)
+                best_candidate = (distance_sq, cand_point)
 
     if best_candidate is not None:
-        _, cand_x, cand_y, cand_z = best_candidate
-        return cand_x, cand_y, cand_z, 'nearby'
+        _, cand_point = best_candidate
+        return cand_point[0], cand_point[1], cand_point[2], 'nearby'
 
-    return x, y, height_scanner.avg_z, 'avg_z'
+    fallback_point = np.array([x, y, height_scanner.avg_z], dtype=np.float64)
+    fallback_point = fallback_point + height_scanner.up_vec * (
+        height_scanner.avg_height - float(fallback_point @ height_scanner.up_vec)
+    )
+    return fallback_point[0], fallback_point[1], fallback_point[2], 'avg_z'
 
 # ==========================================
 # 3. 核心修改：带视线边界过滤的生成逻辑
@@ -132,6 +228,11 @@ def generate_adaptive_layer(min_bounds, max_bounds, gaussians, layer_config,
     print(f"\n🚀 开始生成层级: {layer_name} (H={relative_h}m)")
     
     up_vec_np = height_scanner.up_vec
+    plane_u_np = height_scanner.plane_u
+    plane_v_np = height_scanner.plane_v
+    up_vec_t = torch.tensor(up_vec_np, dtype=torch.float32, device=device)
+    plane_u_np = plane_u_np.astype(np.float32)
+    plane_v_np = plane_v_np.astype(np.float32)
     if scene_center is None:
         scene_center = (min_bounds + max_bounds) / 2
     else:
@@ -179,11 +280,10 @@ def generate_adaptive_layer(min_bounds, max_bounds, gaussians, layer_config,
                     f"退回平均高度 {surf_z:.2f} 生成保底视角。"
                 )
 
-            z_cam = surf_z + (up_vec_np[2] * relative_h)
-            pos = torch.tensor([x, y, z_cam], device=device, dtype=torch.float32)
             look_at = torch.tensor([x, y, surf_z], device=device, dtype=torch.float32)
-            
-            cam = create_lookat_camera(pos, look_at, -up_vec_np, image_size, device)
+            pos = look_at + up_vec_t * float(relative_h)
+
+            cam = create_lookat_camera(pos, look_at, plane_u_np, image_size, device)
             seed_positions.append(pos.cpu().numpy())
             seed_cameras.append(cam)
             
@@ -227,11 +327,11 @@ def generate_adaptive_layer(min_bounds, max_bounds, gaussians, layer_config,
             if not (pos_x_min <= new_x <= pos_x_max and pos_y_min <= new_y <= pos_y_max):
                 continue
             
-            is_hit, surf_z = height_scanner.get_safe_surface_height(new_x, new_y) 
+            is_hit, surf_point = height_scanner.get_safe_surface_point(new_x, new_y)
             if not is_hit: continue
-            
-            z_cam = surf_z + (up_vec_np[2] * relative_h)
-            new_pos = torch.tensor([new_x, new_y, z_cam], device=device, dtype=torch.float32)
+
+            surf_pt = torch.tensor(surf_point, device=device, dtype=torch.float32)
+            new_pos = surf_pt + up_vec_t * float(relative_h)
             
             d, _ = local_tree.query(new_pos.cpu().numpy())
             if d < radius * 0.7: continue
@@ -246,8 +346,8 @@ def generate_adaptive_layer(min_bounds, max_bounds, gaussians, layer_config,
             if (valid_look_x_min <= new_x <= valid_look_x_max and 
                 valid_look_y_min <= new_y <= valid_look_y_max):
                 
-                look_at_center = torch.tensor([new_x, new_y, surf_z], device=device, dtype=torch.float32)
-                cam_nadir = create_lookat_camera(new_pos, look_at_center, np.array([1,0,0]), image_size, device)
+                look_at_center = surf_pt
+                cam_nadir = create_lookat_camera(new_pos, look_at_center, plane_u_np, image_size, device)
                 position_candidates.append((cam_nadir, new_pos)) 
             
             # (B) 四个倾斜视角 (Oblique)
@@ -258,8 +358,14 @@ def generate_adaptive_layer(min_bounds, max_bounds, gaussians, layer_config,
             offsets = [(look_offset, 0), (-look_offset, 0), (0, look_offset), (0, -look_offset)]
             
             for off_x, off_y in offsets:
-                target_x = new_x + off_x
-                target_y = new_y + off_y
+                offset_vec = torch.tensor(
+                    plane_u_np * off_x + plane_v_np * off_y,
+                    dtype=torch.float32,
+                    device=device,
+                )
+                look_at_oblique = surf_pt + offset_vec
+                target_x = float(look_at_oblique[0])
+                target_y = float(look_at_oblique[1])
                 
                 # === [新] 视线剔除核心逻辑 ===
                 # 如果注视点 (target_x, target_y) 跑出了场景有效范围
@@ -269,8 +375,7 @@ def generate_adaptive_layer(min_bounds, max_bounds, gaussians, layer_config,
                     # print("DEBUG: 剔除越界视线") 
                     continue
                 
-                look_at_oblique = torch.tensor([target_x, target_y, surf_z], device=device, dtype=torch.float32)
-                cam_oblique = create_lookat_camera(new_pos, look_at_oblique, np.array([1,0,0]), image_size, device)
+                cam_oblique = create_lookat_camera(new_pos, look_at_oblique, plane_u_np, image_size, device)
                 position_candidates.append((cam_oblique, new_pos))
 
             if not position_candidates:
@@ -351,6 +456,10 @@ def main():
                         help='每个位置生成的最多 5 个不同朝向候选中保留前几个')
     parser.add_argument('--scene_center', type=float, nargs=3, metavar=('X', 'Y', 'Z'),
                         default=None, help='可选的场景中心坐标，格式: X Y Z')
+    parser.add_argument('--up_axis', type=str, default='-z', choices=['+z', '-z'],
+                        help="用于确定地面平面法线的朝向: '+z' 法线朝 +Z 一侧（Z-up，如 MatrixCity），'-z' 朝 -Z 一侧（Z-down，如 Rubble/Building/NWPU）")
+    parser.add_argument('--no_ground_plane_fit', action='store_true',
+                        help="关闭地面主平面拟合，直接使用 --up_axis 指定的坐标轴方向（默认会拟合碰撞网格地面法线）")
 
     args = parser.parse_args()
     
@@ -359,7 +468,11 @@ def main():
         return
 
     min_bounds, max_bounds, gaussians = load_gaussian_ply(args.ply_file)
-    height_scanner = HeightScanner(args.mesh_file)
+    height_scanner = HeightScanner(
+        args.mesh_file,
+        up_axis=args.up_axis,
+        fit_ground_plane=not args.no_ground_plane_fit,
+    )
     
     layers_config = [
         {'name': 'Low_Altitude', 'relative_height': abs(args.low_h), 'radius': args.low_radius, 'max_iter': args.low_iter},
@@ -393,6 +506,7 @@ def main():
     with open(save_path, 'w') as f:
         f.write(f"# Filtered Cameras (Look-At Check)\n")
         f.write(f"# Avg Z Used: {height_scanner.avg_z:.2f}\n")
+        f.write(f"# Up Vector: {np.round(height_scanner.up_vec, 6).tolist()}\n")
         f.write(f"# Format: id x y z qw qx qy qz\n")
         
         for idx, cam, pos in zip(all_ids, all_cameras, all_positions):

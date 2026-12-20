@@ -1,8 +1,16 @@
 # Reference LoD construction parameters for the four scenes in the paper.
 # These values correspond to the arguments passed to scripts/generate_views.py,
 # scripts/build_lod.py and scripts/render_lod.py (they are not loaded automatically).
+# render_sh_degree: 0-3; the paper uses 3. Note that the CLI default is 0
+# (DC only), so pass --render_sh_degree 3 explicitly to build_lod.py and render_lod.py.
+# up_axis: sign of the vertical axis for scripts/generate_views.py ('-z' = Z-down, '+z' = Z-up).
+# The actual up vector is fitted as the ground-plane normal of the collision mesh and oriented by up_axis.
+# NOTE: COLMAP reconstructions can differ in world scale and Z direction across datasets/runs.
+# The values below are reference settings from the paper's processed scenes; adjust them
+# (especially low_h, high_h, cell_size, increase_radius and up_axis) to your actual scene.
 
 rubble:
+  up_axis: "-z"
   low_h: -1.5
   high_h: -3.0
   low_iter: 400
@@ -13,6 +21,7 @@ rubble:
   camera_poses_type: bfs
 
 building:
+  up_axis: "-z"
   low_h: -1.5
   high_h: -3.0
   low_iter: 400
@@ -23,6 +32,7 @@ building:
   camera_poses_type: bfs
 
 matrix_city:
+  up_axis: "+z"
   low_h: 1.0
   high_h: 2.0
   low_iter: 2000
@@ -33,6 +43,7 @@ matrix_city:
   camera_poses_type: bfs
 
 nwpu:
+  up_axis: "-z"
   low_h: -1.5
   high_h: -3.0
   low_iter: 200
